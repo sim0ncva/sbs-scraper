@@ -106,9 +106,23 @@ async def _consultar(page, placa: str) -> dict:
         content = await page.content()
         if "Listado de" not in content and "Resultado de la" not in content:
             low = content.lower()
-            if "no se encontr" in low or "no tiene" in low:
+            no_soat_markers = (
+                "no se encontr", "no tiene", "no cuenta", "no registra",
+                "no existe", "sin registro", "sin resultado",
+                "no hemos encontrado", "no se ha encontrado",
+                "no se hallaron", "no se hallo", "ningun resultado",
+                "sin coincidencias", "no existen datos", "no encontramos",
+                "no se han encontrado", "no se han hallado",
+            )
+            if any(m in low for m in no_soat_markers):
                 result["error"] = "Sin SOAT registrado"
             else:
+                # Ambiguo: loguear snippet para poder ajustar markers después
+                log.warning(
+                    "ambiguous SBS response for %s (no table, no known marker); "
+                    "body[0:600]=%r",
+                    placa, content[:600].replace("\n", " ").replace("  ", " "),
+                )
                 result["error"] = "Sin datos (posible bloqueo reCAPTCHA)"
             return result
 
