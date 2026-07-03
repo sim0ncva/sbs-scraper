@@ -1,20 +1,17 @@
 """
-Microservicio FastAPI que expone el scraper SBS SOAT (Playwright) via HTTP.
+Microservicio FastAPI que expone el scraper SBS SOAT via HTTP.
+Usa patchright (fork antidetección de Playwright) para pasar reCAPTCHA v3.
 Deploy: Render.com Web Service (Docker) — plan Free.
-
-Diseño:
-- App boot rapido: NO se lanza Chromium en startup (evita OOM y timeout de Render).
-- Chromium se lanza lazy en la primera llamada a /scrape y se reutiliza.
-- Env var SBS_SCRAPER_TOKEN se lee en tiempo de request, no al importar.
 """
 import os
 import sys
 import time
+import random
 import asyncio
 import logging
 from fastapi import FastAPI, HTTPException, Depends, Header
 from pydantic import BaseModel, Field
-from playwright.async_api import async_playwright
+from patchright.async_api import async_playwright
 
 logging.basicConfig(
     level=logging.INFO,
@@ -80,10 +77,29 @@ async def _consultar(page, placa: str) -> dict:
         "fecha_vencimiento": None, "comentario": None, "error": None,
     }
     try:
-        await page.goto(SBS_URL, wait_until="networkidle", timeout=30000)
+        await page.goto(SBS_URL, wait_until="domcontentloaded", timeout=30000)
+
+        # Esperar a que grecaptcha se cargue y ejecute, poblando el hidden field
+        try:
+            await page.wait_for_function(
+                """() => {
+                    const el = document.getElementById('ctl00_MainBodyContent_hdnReCaptchaV3');
+                    return el && el.value && el.value.length > 20;
+                }""",
+                timeout=20000,
+            )
+            log.info("recaptcha token generated for %s", placa)
+        except Exception as e:
+            log.warning("recaptcha token wait timed out for %s: %s", placa, e)
+
+        # Pequeñas pausas humanas
+        await asyncio.sleep(random.uniform(0.4, 0.9))
         await page.fill('#ctl00_MainBodyContent_txtPlaca', placa)
+        await asyncio.sleep(random.uniform(0.2, 0.5))
         await page.check('#ctl00_MainBodyContent_rblOpcionesSeguros_0')
+        await asyncio.sleep(random.uniform(0.3, 0.7))
         await page.click('#ctl00_MainBodyContent_btnIngresarPla')
+
         await page.wait_for_load_state("networkidle", timeout=30000)
         await asyncio.sleep(1)
 
@@ -140,7 +156,7 @@ async def health():
 @app.post("/scrape", dependencies=[Depends(_auth)])
 async def scrape(body: ScrapeIn):
     browser = await _get_browser()
-    async with _scrape_lock:  # 1 scrape a la vez (SBS + reCAPTCHA no toleran paralelismo)
+    async with _scrape_lock:
         ctx = await browser.new_context(
             user_agent=("Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
                         "AppleWebKit/537.36 (KHTML, like Gecko) "
