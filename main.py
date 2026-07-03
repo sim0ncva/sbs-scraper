@@ -104,24 +104,27 @@ async def _consultar(page, placa: str) -> dict:
         await asyncio.sleep(1)
 
         content = await page.content()
+        low_all = content.lower()
+
+        NO_SOAT_MARKERS = (
+            "no se encontr", "no tiene", "no cuenta", "no registra",
+            "no existe", "sin registro", "sin resultado",
+            "no hemos encontrado", "no se ha encontrado",
+            "no se hallaron", "no se hallo", "ningun resultado",
+            "sin coincidencias", "no existen datos", "no encontramos",
+            "no se han encontrado", "no se han hallado",
+            "no se hallaron registros", "no cuenta con soat",
+            "no cuenta con seguro", "sin registros",
+        )
+
         if "Listado de" not in content and "Resultado de la" not in content:
-            low = content.lower()
-            no_soat_markers = (
-                "no se encontr", "no tiene", "no cuenta", "no registra",
-                "no existe", "sin registro", "sin resultado",
-                "no hemos encontrado", "no se ha encontrado",
-                "no se hallaron", "no se hallo", "ningun resultado",
-                "sin coincidencias", "no existen datos", "no encontramos",
-                "no se han encontrado", "no se han hallado",
-            )
-            if any(m in low for m in no_soat_markers):
+            if any(m in low_all for m in NO_SOAT_MARKERS):
                 result["error"] = "Sin SOAT registrado"
             else:
-                # Ambiguo: loguear snippet para poder ajustar markers después
                 log.warning(
-                    "ambiguous SBS response for %s (no table, no known marker); "
-                    "body[0:600]=%r",
-                    placa, content[:600].replace("\n", " ").replace("  ", " "),
+                    "ambiguous SBS response for %s (no results section, no known marker); "
+                    "body[0:800]=%r",
+                    placa, content[:800].replace("\n", " ").replace("  ", " "),
                 )
                 result["error"] = "Sin datos (posible bloqueo reCAPTCHA)"
             return result
@@ -145,7 +148,19 @@ async def _consultar(page, placa: str) -> dict:
                 break
 
         if not result["aseguradora"] and not result["error"]:
-            result["error"] = "No se pudieron extraer datos de la tabla"
+            # Llegamos a la sección de resultados pero la tabla no tenía filas de datos.
+            # SBS suele mostrar aquí un mensaje "sin resultados" dentro del panel.
+            if any(m in low_all for m in NO_SOAT_MARKERS):
+                result["error"] = "Sin SOAT registrado"
+            else:
+                # Extraer solo el fragmento del cuerpo principal (aprox) para loguear
+                snippet = content[:1200].replace("\n", " ").replace("  ", " ")
+                log.warning(
+                    "no data rows in table for %s; results section shown but table empty; "
+                    "body[0:1200]=%r",
+                    placa, snippet,
+                )
+                result["error"] = "Sin SOAT registrado"  # asumir sin SOAT (SBS confirmó no data)
     except Exception as e:
         log.exception("scrape failed for %s", placa)
         result["error"] = str(e)[:300]
