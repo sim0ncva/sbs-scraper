@@ -1,36 +1,59 @@
 """
 Microservicio FastAPI que expone el scraper SBS SOAT (Playwright) via HTTP.
 Deploy: Render.com Web Service (Docker) — plan Free.
+
+Diseño:
+- App boot rapido: NO se lanza Chromium en startup (evita OOM y timeout de Render).
+- Chromium se lanza lazy en la primera llamada a /scrape y se reutiliza.
+- Env var SBS_SCRAPER_TOKEN se lee en tiempo de request, no al importar.
 """
 import os
+import sys
 import time
 import asyncio
-from contextlib import asynccontextmanager
+import logging
 from fastapi import FastAPI, HTTPException, Depends, Header
 from pydantic import BaseModel, Field
-from playwright.async_api import async_playwright, Browser
+from playwright.async_api import async_playwright
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s %(levelname)s %(name)s %(message)s",
+    stream=sys.stdout,
+)
+log = logging.getLogger("sbs-scraper")
 
 SBS_URL = "https://servicios.sbs.gob.pe/reportesoat/BusquedaPlaca"
-AUTH_TOKEN = os.environ["SBS_SCRAPER_TOKEN"]  # falla al iniciar si no está seteado
 
 _pw = None
-_browser: Browser | None = None
-_lock = asyncio.Lock()
+_browser = None
+_browser_lock = asyncio.Lock()
+_scrape_lock = asyncio.Lock()
 
 
-@asynccontextmanager
-async def lifespan(app: FastAPI):
-    global _browser, _pw
-    _pw = await async_playwright().start()
-    _browser = await _pw.chromium.launch(headless=True)
-    yield
-    if _browser:
-        await _browser.close()
-    if _pw:
-        await _pw.stop()
+async def _get_browser():
+    global _pw, _browser
+    if _browser is not None:
+        return _browser
+    async with _browser_lock:
+        if _browser is not None:
+            return _browser
+        log.info("launching chromium (first request)")
+        _pw = await async_playwright().start()
+        _browser = await _pw.chromium.launch(
+            headless=True,
+            args=[
+                "--no-sandbox",
+                "--disable-dev-shm-usage",
+                "--disable-gpu",
+                "--disable-blink-features=AutomationControlled",
+            ],
+        )
+        log.info("chromium ready")
+        return _browser
 
 
-app = FastAPI(lifespan=lifespan)
+app = FastAPI()
 
 
 class ScrapeIn(BaseModel):
@@ -38,9 +61,13 @@ class ScrapeIn(BaseModel):
 
 
 def _auth(authorization: str = Header(...)):
+    token = os.environ.get("SBS_SCRAPER_TOKEN")
+    if not token:
+        log.error("SBS_SCRAPER_TOKEN env var not set")
+        raise HTTPException(500, "server_misconfigured")
     if not authorization.startswith("Bearer "):
         raise HTTPException(401, "missing_bearer")
-    if authorization[7:] != AUTH_TOKEN:
+    if authorization[7:] != token:
         raise HTTPException(401, "invalid_token")
 
 
@@ -90,13 +117,19 @@ async def _consultar(page, placa: str) -> dict:
         if not result["aseguradora"] and not result["error"]:
             result["error"] = "No se pudieron extraer datos de la tabla"
     except Exception as e:
+        log.exception("scrape failed for %s", placa)
         result["error"] = str(e)[:300]
     return result
 
 
 @app.get("/")
 async def root():
-    return {"service": "sbs-scraper", "status": "ok"}
+    return {
+        "service": "sbs-scraper",
+        "status": "ok",
+        "browser_ready": _browser is not None,
+        "token_configured": bool(os.environ.get("SBS_SCRAPER_TOKEN")),
+    }
 
 
 @app.get("/health")
@@ -106,10 +139,9 @@ async def health():
 
 @app.post("/scrape", dependencies=[Depends(_auth)])
 async def scrape(body: ScrapeIn):
-    if _browser is None:
-        raise HTTPException(503, "browser_not_ready")
-    async with _lock:  # 1 request a la vez: SBS + reCAPTCHA no toleran paralelismo
-        ctx = await _browser.new_context(
+    browser = await _get_browser()
+    async with _scrape_lock:  # 1 scrape a la vez (SBS + reCAPTCHA no toleran paralelismo)
+        ctx = await browser.new_context(
             user_agent=("Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
                         "AppleWebKit/537.36 (KHTML, like Gecko) "
                         "Chrome/122.0.0.0 Safari/537.36"),
